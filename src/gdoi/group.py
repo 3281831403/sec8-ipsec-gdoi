@@ -12,7 +12,7 @@ import hashlib
 import hmac
 
 VERSION = "1"
-MAX_ACL = 10
+MAX_ACL = 8
 MAX_LIFETIME = 86400
 MIN_LIFETIME = 60
 ALGS = ("aes-128", "aes-256", "3des")
@@ -26,7 +26,7 @@ _HEX = set("0123456789abcdef")
 _TRANSITIONS = {
     ("joined", "rekey"): "rekeying",
     ("rekeying", "ack"): "joined",
-    ("rekeying", "timeout"): "joined",
+    ("rekeying", "timeout"): "expired",
 }
 _NEED_STATE = {"rekey": "joined", "ack": "rekeying", "timeout": "rekeying"}
 _ERROR = "invalid gdoi group"
@@ -35,12 +35,18 @@ _ERROR = "invalid gdoi group"
 def normalize_gid(gid):
     if not isinstance(gid, str):
         raise ValueError(_ERROR)
-    value = gid.strip()
-    if not 8 <= len(value) <= 40:
+    value = gid.strip().lower()
+    if not 8 <= len(value) <= 32:
+        raise ValueError(_ERROR)
+    if len(value) % 2:
         raise ValueError(_ERROR)
     if not set(value) <= _HEX:
         raise ValueError(_ERROR)
     return value
+
+
+def _digits(text):
+    return bool(text) and all(char in "0123456789" for char in text)
 
 
 def _port_spec(spec):
@@ -48,13 +54,13 @@ def _port_spec(spec):
         return ("*",)
     if "-" in spec:
         low, separator, high = spec.partition("-")
-        if not separator or not low.isdigit() or not high.isdigit():
+        if not separator or not _digits(low) or not _digits(high):
             raise ValueError(_ERROR)
         start, stop = int(low), int(high)
         if not (0 <= start <= stop <= 65535):
             raise ValueError(_ERROR)
         return ("range", start, stop)
-    if not spec.isdigit() or not 0 <= int(spec) <= 65535:
+    if not _digits(spec) or not 0 <= int(spec) <= 65535:
         raise ValueError(_ERROR)
     return ("exact", int(spec))
 
@@ -94,7 +100,7 @@ def parse_group(text):
         raise ValueError(_ERROR)
     if name[0] == "-" or name[-1] == "-":
         raise ValueError(_ERROR)
-    if not fields["lifetime"].isdigit():
+    if not fields["lifetime"] or not _digits(fields["lifetime"]):
         raise ValueError(_ERROR)
     lifetime = int(fields["lifetime"])
     if not MIN_LIFETIME <= lifetime <= MAX_LIFETIME:
@@ -142,11 +148,14 @@ def verify_signature(group, key):
     """Return True when sig is the full HMAC-SHA256 of the canonical form."""
     if not isinstance(key, str) or not key:
         raise ValueError(_ERROR)
-    signature = group["sig"].lower()
+    signature = group.get("sig")
+    if not isinstance(signature, str):
+        return False
+    signature = signature.lower()
     if len(signature) != 64 or not set(signature) <= _HEX:
         return False
     expected = hmac.new(key.encode("utf-8"), canonical(group), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(signature[:32], expected[:32])
+    return hmac.compare_digest(signature, expected)
 
 
 def lifetime_ok(issued, now, lifetime):
@@ -156,7 +165,17 @@ def lifetime_ok(issued, now, lifetime):
             raise ValueError(_ERROR)
     if lifetime <= 0:
         raise ValueError(_ERROR)
-    return now - issued <= lifetime
+    if issued > now:
+        return False
+    return now - issued < lifetime
+
+
+def _covers(spec, number):
+    if spec == ("*",):
+        return True
+    if spec[0] == "exact":
+        return spec[1] == number
+    return spec[1] <= number <= spec[2]
 
 
 def acl_match(acl, packet):
@@ -165,24 +184,16 @@ def acl_match(acl, packet):
         raise ValueError(_ERROR)
     proto, separator, port = packet.partition(":")
     proto = proto.strip().lower()
-    if not separator or proto not in PROTOS or not port.strip().isdigit():
+    if not separator or proto not in PROTOS or not _digits(port.strip()):
         raise ValueError(_ERROR)
     number = int(port.strip())
     if not 0 <= number <= 65535:
         raise ValueError(_ERROR)
     for item in acl:
         rule_proto, spec = _entry(item)
-        if rule_proto == "*":
-            return True
-        if rule_proto != proto:
+        if rule_proto not in (proto, "*"):
             continue
-        if spec == ("*",):
-            return True
-        if spec[0] == "exact":
-            if spec[1] == number:
-                return True
-            continue
-        if spec[1] <= number < spec[2]:
+        if _covers(spec, number):
             return True
     return False
 
@@ -192,7 +203,7 @@ def rekey_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "rekeying"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
